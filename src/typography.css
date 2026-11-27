@@ -1,0 +1,24 @@
+:where(h1, h2, h3, strong, b) {
+  font-weight: 600;
+}
+
+:root {
+  font-weight: 300;
+}
+
+.auth-card h1,
+.root-label,
+.expand-control text,
+.map-child text,
+.focus-card strong,
+.mindmap-empty h2,
+.detail-title,
+.wordmark h1,
+.thought-intro h2,
+.thought-bubble strong,
+.empty-space h3,
+.capture-dialog h2,
+.detail-header h2,
+.developments h3 {
+  font-family: "Inter", sans-serif;
+}

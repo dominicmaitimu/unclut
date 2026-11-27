@@ -1,95 +1,156 @@
-import { supabase } from '../services/supabase.js'
+import { apiRequest } from '../services/api.js'
 
 export class MindClutterRepository {
-  async list({ includeArchived = false } = {}) {
-    const user = await currentUser()
-    await flushPending(user.id)
+  async listBoards() {
     try {
-      let query = supabase.from('mind_clutters').select('*').eq('user_id', user.id).order('updated_at', { ascending: false })
-      if (!includeArchived) query = query.eq('archived', false)
-      const { data, error } = await query
-      if (error) throw error
-      const rows = data.map(fromRow)
-      await writeCache(user.id, rows)
+      const { boards } = await apiRequest('/api/boards.php')
+      await writeBoardsCache(boards)
+      return boards
+    } catch (error) {
+      if (error.status && error.status < 500) throw error
+      const cached = await readBoardsCache()
+      if (cached) return cached
+      throw error
+    }
+  }
+
+  async createBoard(name) {
+    const { board } = await apiRequest('/api/boards.php', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    })
+    const boards = await readBoardsCache() || []
+    await writeBoardsCache([board, ...boards.filter((item) => item.id !== board.id)])
+    return board
+  }
+
+  async list({ boardId, includeArchived = false } = {}) {
+    await flushPending()
+    try {
+      const query = new URLSearchParams()
+      if (boardId) query.set('boardId', boardId)
+      if (!includeArchived) query.set('includeArchived', '0')
+      const { mindClutters } = await apiRequest(`/api/mind-clutters.php${query.size ? `?${query}` : ''}`)
+      const rows = mindClutters.map(fromRow)
+      const cached = await readCache() || []
+      const boards = await readBoardsCache()
+      const legacyBoardId = cachedDefaultBoardId(boards)
+      const otherBoardRows = cached
+        .map((item) => ({ ...item, boardId: item.boardId || legacyBoardId }))
+        .filter((item) => item.boardId !== boardId && !rows.some((row) => row.id === item.id))
+      await writeCache([...rows, ...otherBoardRows])
       return rows
     } catch (error) {
-      const cached = await readCache(user.id)
-      if (cached) return includeArchived ? cached : cached.filter((mindClutter) => !mindClutter.archived)
+      if (error.status && error.status < 500) throw error
+      const cached = await readCache()
+      if (cached) {
+        const boards = await readBoardsCache()
+        const legacyBoardId = cachedDefaultBoardId(boards)
+        const rows = cached.map((mindClutter) => ({
+          ...mindClutter,
+          boardId: mindClutter.boardId || legacyBoardId,
+        }))
+        return rows.filter((mindClutter) => (!boardId || mindClutter.boardId === boardId) && (includeArchived || !mindClutter.archived))
+      }
       throw error
     }
   }
 
   async save(mindClutter) {
-    const user = await currentUser()
+    const boardId = mindClutter.boardId || cachedDefaultBoardId(await readBoardsCache())
+    const withBoard = { ...mindClutter, boardId }
     try {
-      const { data, error } = await supabase.from('mind_clutters').upsert(toRow(mindClutter, user.id)).select().single()
-      if (error) throw error
-      const saved = fromRow(data)
-      await updateCache(user.id, saved)
+      const { mindClutter: row } = await apiRequest('/api/mind-clutters.php', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'save', mindClutter: toRow(withBoard) }),
+      })
+      const saved = fromRow(row)
+      await updateCache(saved)
       return saved
     } catch (error) {
-      await enqueue(user.id, { type: 'save', updatedAt: mindClutter.updatedAt, mindClutter })
-      await updateCache(user.id, mindClutter)
-      return mindClutter
+      if (error.status && error.status < 500) throw error
+      await enqueue({ type: 'save', updatedAt: withBoard.updatedAt, mindClutter: withBoard })
+      await updateCache(withBoard)
+      return withBoard
     }
   }
 
   async delete(id) {
-    const user = await currentUser()
     try {
-      const { error } = await supabase.from('mind_clutters').delete().eq('id', id).eq('user_id', user.id)
-      if (error) throw error
-      await removeFromCache(user.id, id)
+      await apiRequest('/api/mind-clutters.php', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'delete', id }),
+      })
+      await removeFromCache(id)
     } catch (error) {
-      await enqueue(user.id, { type: 'delete', id, updatedAt: new Date().toISOString() })
-      await removeFromCache(user.id, id)
+      if (error.status && error.status < 500) throw error
+      await enqueue({ type: 'delete', id, updatedAt: new Date().toISOString() })
+      await removeFromCache(id)
     }
   }
 }
 
-const cacheKey = (userId) => `unclut-data-${userId}`
-const queueKey = (userId) => `unclut-pending-${userId}`
+const cacheKey = 'unclut-data-private'
+const queueKey = 'unclut-pending-private'
+const boardsCacheKey = 'unclut-boards-private'
+const defaultBoardId = '347e085a-304a-4055-ab8f-38f17d26754e'
 
-async function readCache(userId) {
-  try { return await decrypt(localStorage.getItem(cacheKey(userId))) } catch { localStorage.removeItem(cacheKey(userId)); return null }
+function cachedDefaultBoardId(boards) {
+  return boards?.find((board) => board.id === defaultBoardId)?.id || boards?.[0]?.id
 }
 
-async function writeCache(userId, mindClutters) {
-  try { localStorage.setItem(cacheKey(userId), await encrypt(mindClutters)) } catch { /* Offline cache is optional when Web Crypto is unavailable. */ }
+async function readCache() {
+  try { return await decrypt(localStorage.getItem(cacheKey)) } catch { localStorage.removeItem(cacheKey); return null }
 }
 
-async function updateCache(userId, mindClutter) {
-  const cached = await readCache(userId) || []
-  await writeCache(userId, [mindClutter, ...cached.filter((item) => item.id !== mindClutter.id)])
+async function writeCache(mindClutters) {
+  try { localStorage.setItem(cacheKey, await encrypt(mindClutters)) } catch { /* Offline cache is optional when Web Crypto is unavailable. */ }
 }
 
-async function removeFromCache(userId, id) {
-  await writeCache(userId, (await readCache(userId) || []).filter((item) => item.id !== id))
+async function readBoardsCache() {
+  try { return await decrypt(localStorage.getItem(boardsCacheKey)) } catch { localStorage.removeItem(boardsCacheKey); return null }
 }
 
-async function enqueue(userId, operation) {
-  const pending = await readQueue(userId)
-  await writeQueue(userId, [...pending.filter((item) => item.id !== operation.mindClutter?.id && item.id !== operation.id), operation])
+async function writeBoardsCache(boards) {
+  try { localStorage.setItem(boardsCacheKey, await encrypt(boards)) } catch { /* Offline board cache is optional when Web Crypto is unavailable. */ }
 }
 
-async function flushPending(userId) {
-  const pending = await readQueue(userId)
+async function updateCache(mindClutter) {
+  const cached = await readCache() || []
+  await writeCache([mindClutter, ...cached.filter((item) => item.id !== mindClutter.id)])
+}
+
+async function removeFromCache(id) {
+  await writeCache((await readCache() || []).filter((item) => item.id !== id))
+}
+
+async function enqueue(operation) {
+  const pending = await readQueue()
+  await writeQueue([...pending.filter((item) => item.id !== operation.mindClutter?.id && item.id !== operation.id), operation])
+}
+
+async function flushPending() {
+  const pending = await readQueue()
   if (!pending.length) return
   try {
     for (const operation of pending) {
-      const { data: remote, error: readError } = await supabase.from('mind_clutters').select('updated_at').eq('id', operation.mindClutter?.id || operation.id).eq('user_id', userId).maybeSingle()
-      if (readError) return
-      if (remote && operation.updatedAt && remote.updated_at > operation.updatedAt) continue
-      const request = operation.type === 'delete'
-        ? supabase.from('mind_clutters').delete().eq('id', operation.id).eq('user_id', userId)
-        : supabase.from('mind_clutters').upsert(toRow(operation.mindClutter, userId))
-      const { error } = await request
-      if (error) return
+      const id = operation.mindClutter?.id || operation.id
+      const { mindClutter: remote } = await apiRequest(`/api/mind-clutters.php?id=${encodeURIComponent(id)}`)
+      if (remote && operation.updatedAt && Date.parse(remote.updated_at) > Date.parse(operation.updatedAt)) continue
+      await apiRequest('/api/mind-clutters.php', {
+        method: 'POST',
+        body: JSON.stringify(operation.type === 'delete'
+          ? { action: 'delete', id: operation.id }
+          : { action: 'save', mindClutter: toRow({
+            ...operation.mindClutter,
+            boardId: operation.mindClutter.boardId || cachedDefaultBoardId(await readBoardsCache()),
+          }) }),
+      })
     }
   } catch {
     return
   }
-  localStorage.removeItem(queueKey(userId))
+  localStorage.removeItem(queueKey)
 }
 
 const cryptoDb = new Promise((resolve, reject) => {
@@ -122,12 +183,12 @@ async function decrypt(value) {
   return JSON.parse(new TextDecoder().decode(decrypted))
 }
 
-async function readQueue(userId) {
-  try { return await decrypt(localStorage.getItem(queueKey(userId))) || [] } catch { localStorage.removeItem(queueKey(userId)); return [] }
+async function readQueue() {
+  try { return await decrypt(localStorage.getItem(queueKey)) || [] } catch { localStorage.removeItem(queueKey); return [] }
 }
 
-async function writeQueue(userId, pending) {
-  localStorage.setItem(queueKey(userId), await encrypt(pending))
+async function writeQueue(pending) {
+  localStorage.setItem(queueKey, await encrypt(pending))
 }
 
 function idbRequest(request) {
@@ -148,18 +209,10 @@ function fromBase64(value) {
   return Uint8Array.from(binary, (character) => character.charCodeAt(0))
 }
 
-async function currentUser() {
-  const { data: sessionData } = await supabase.auth.getSession()
-  if (sessionData.session?.user) return sessionData.session.user
-  const { data, error } = await supabase.auth.getUser()
-  if (data.user) return data.user
-  throw error || new Error('Geen ingelogde gebruiker.')
-}
-
-function toRow(mindClutter, userId) {
+function toRow(mindClutter) {
   return {
     id: mindClutter.id,
-    user_id: userId,
+    board_id: mindClutter.boardId,
     title: mindClutter.title,
     content: mindClutter.content,
     original_content: mindClutter.originalContent,
@@ -180,6 +233,7 @@ function toRow(mindClutter, userId) {
 function fromRow(row) {
   return {
     id: row.id,
+    boardId: row.board_id,
     title: row.title,
     content: row.content,
     originalContent: row.original_content,
